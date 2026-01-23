@@ -273,6 +273,43 @@ async fn rollback_version(
     Path(version_id): Path<String>,
 ) -> Result<Json<ValidationResult>, ApiError> {
     let version_id = ConfigVersionId(Uuid::parse_str(&version_id)?);
+    
+    // Get all versions to find the previous active one
+    let versions = state.store.list_config_versions().await?;
+    
+    // Find the version being rolled back
+    let current_version = versions
+        .iter()
+        .find(|v| v.version_id == version_id)
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("version not found")))?;
+    
+    // Find the previous active version (most recent active version created before current)
+    let previous_active = versions
+        .iter()
+        .filter(|v| {
+            v.status == "active"
+                && v.version_id != version_id
+                && v.created_at_unix_ms < current_version.created_at_unix_ms
+        })
+        .max_by_key(|v| v.created_at_unix_ms)
+        .ok_or_else(|| {
+            ApiError::bad_request(anyhow::anyhow!(
+                "no previous active version found to rollback to"
+            ))
+        })?;
+    
+    // Get the snapshot for the previous active version
+    let snapshot_blob = state
+        .store
+        .get_snapshot(previous_active.version_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(anyhow::anyhow!(
+                "snapshot not found for previous active version"
+            ))
+        })?;
+    
+    // Mark current version as rolled back
     state
         .store
         .update_config_status(version_id, "rolled_back".to_string())
@@ -284,6 +321,19 @@ async fn rollback_version(
                 ApiError::from(e)
             }
         })?;
+    
+    // Ensure previous version is marked as active (in case it wasn't)
+    if previous_active.status != "active" {
+        state
+            .store
+            .update_config_status(previous_active.version_id, "active".to_string())
+            .await?;
+    }
+    
+    // Broadcast the snapshot to restore the previous configuration
+    let snapshot_msg = protocol::serialize_snapshot(previous_active.version_id, snapshot_blob);
+    state.broadcaster.publish(snapshot_msg);
+    
     Ok(Json(ValidationResult { ok: true }))
 }
 
