@@ -153,13 +153,7 @@ fn build_upstream_targets(
     Ok(targets_vec
         .into_iter()
         .map(|t| {
-            let scheme = t.scheme.unwrap_or_else(|| {
-                if t.port == 443 {
-                    "https".to_string()
-                } else {
-                    "http".to_string()
-                }
-            });
+            let scheme = t.scheme.unwrap_or_else(|| "http".to_string());
             UpstreamTarget {
                 url: format!("{}://{}:{}", scheme, t.host, t.port),
                 weight: 1,
