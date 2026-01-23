@@ -150,33 +150,31 @@ async fn publish_spec(
         base_path: "".to_string(),
     };
     let output = compiler::compile_openapi(&doc, &input);
+    let version_id = ConfigVersionId(Uuid::new_v4());
+
+    let mut route_records = Vec::new();
     for route in &output.routes {
         let compiled = output
             .snapshot
             .route_table
             .get(&route.route_id)
             .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("route missing")))?;
-        state
-            .store
-            .insert_route(RouteRecord {
-                route_id: route.route_id.0.to_string(),
-                spec_id,
-                operation_id: route.operation_id.clone(),
-                compiled_route: serde_json::to_value(compiled)?,
-            })
-            .await?;
+        route_records.push(RouteRecord {
+            route_id: route.route_id.0.to_string(),
+            spec_id,
+            operation_id: route.operation_id.clone(),
+            compiled_route: serde_json::to_value(compiled)?,
+        });
     }
-    let version_id = ConfigVersionId(Uuid::new_v4());
-    state
-        .store
-        .insert_config_version(ConfigVersionRecord {
-            version_id,
-            created_at_unix_ms: chrono::Utc::now().timestamp_millis(),
-            created_by: "system".to_string(),
-            checksum: "pending".to_string(),
-            status: "active".to_string(),
-        })
-        .await?;
+
+    let version_record = ConfigVersionRecord {
+        version_id,
+        created_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+        created_by: "system".to_string(),
+        checksum: "pending".to_string(),
+        status: "active".to_string(),
+    };
+
     let snapshot_data = SnapshotData {
         version_id,
         published_at_unix_ms: output.snapshot.published_at_unix_ms,
@@ -186,9 +184,10 @@ async fn publish_spec(
         policy_graph: output.snapshot.policy_graph.clone(),
     };
     let snapshot_payload = serde_json::to_vec(&snapshot_data)?;
+
     state
         .store
-        .insert_snapshot(version_id, snapshot_payload.clone())
+        .batch_insert_publish(route_records, version_record, snapshot_payload.clone())
         .await?;
     let snapshot_msg = protocol::serialize_snapshot(version_id, snapshot_payload);
     state.broadcaster.publish(snapshot_msg);
@@ -447,5 +446,22 @@ impl Storage for MemoryStore {
 
     async fn get_snapshot(&self, version_id: ConfigVersionId) -> Result<Option<Vec<u8>>> {
         Ok(self.snapshots.lock().await.get(&version_id).cloned())
+    }
+
+    async fn batch_insert_publish(
+        &self,
+        routes: Vec<RouteRecord>,
+        version: ConfigVersionRecord,
+        snapshot_blob: Vec<u8>,
+    ) -> Result<()> {
+        let mut routes_guard = self.routes.lock().await;
+        let mut versions_guard = self.versions.lock().await;
+        let mut snapshots_guard = self.snapshots.lock().await;
+
+        routes_guard.extend(routes);
+        versions_guard.push(version);
+        snapshots_guard.insert(version.version_id, snapshot_blob);
+
+        Ok(())
     }
 }

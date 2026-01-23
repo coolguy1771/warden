@@ -132,6 +132,13 @@ pub fn compile_openapi(doc: &OpenAPI, input: &CompilationInput) -> CompilationOu
     CompilationOutput { snapshot, routes }
 }
 
+/// Extracts HTTP method operations from an OpenAPI PathItem.
+///
+/// Supported methods: GET, POST, PUT, PATCH, DELETE
+///
+/// Note: HEAD, OPTIONS, TRACE, and CONNECT operations are not currently
+/// supported. If an OpenAPI spec contains these methods, they will be
+/// ignored and no routes will be generated for them.
 fn method_ops(item: &openapiv3::PathItem) -> Vec<(HttpMethod, &openapiv3::Operation)> {
     let mut ops = Vec::new();
     if let Some(op) = item.get.as_ref() {
