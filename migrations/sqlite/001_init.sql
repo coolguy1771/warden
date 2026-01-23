@@ -6,7 +6,8 @@ CREATE TABLE IF NOT EXISTS specs (
   version TEXT NOT NULL,
   raw_spec TEXT NOT NULL CHECK (json_valid(raw_spec)),
   metadata TEXT NOT NULL CHECK (json_valid(metadata)),
-  created_at_unix_ms INTEGER NOT NULL
+  created_at_unix_ms INTEGER NOT NULL,
+  UNIQUE(service_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS routes (
