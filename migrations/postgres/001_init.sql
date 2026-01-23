@@ -4,15 +4,18 @@ CREATE TABLE IF NOT EXISTS specs (
   version TEXT NOT NULL,
   raw_spec JSONB NOT NULL,
   metadata JSONB NOT NULL,
-  created_at_unix_ms BIGINT NOT NULL
+  created_at_unix_ms BIGINT NOT NULL,
+  UNIQUE (service_id, version)
 );
 
 CREATE TABLE IF NOT EXISTS routes (
   route_id TEXT PRIMARY KEY,
-  spec_id TEXT NOT NULL,
+  spec_id TEXT NOT NULL REFERENCES specs(spec_id) ON DELETE CASCADE ON UPDATE CASCADE,
   operation_id TEXT NOT NULL,
   compiled_route JSONB NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_routes_spec_id ON routes(spec_id);
 
 CREATE TABLE IF NOT EXISTS upstreams (
   upstream_id TEXT PRIMARY KEY,
@@ -39,6 +42,6 @@ CREATE TABLE IF NOT EXISTS config_versions (
 );
 
 CREATE TABLE IF NOT EXISTS snapshots (
-  version_id TEXT PRIMARY KEY,
+  version_id TEXT PRIMARY KEY REFERENCES config_versions(version_id) ON DELETE CASCADE ON UPDATE CASCADE,
   snapshot_blob BYTEA NOT NULL
 );

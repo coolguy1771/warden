@@ -25,8 +25,7 @@ id_type!(PolicyId);
 id_type!(ConfigVersionId);
 id_type!(FilterChainId);
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub struct FilterChainRef(pub FilterChainId);
+pub type FilterChainRef = FilterChainId;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum HttpMethod {
@@ -97,7 +96,7 @@ pub struct PolicyBindingIR {
 pub struct RequestValidationIR {
     pub allow_unknown_query: bool,
     pub allow_unknown_headers: bool,
-    pub max_body_bytes: usize,
+    pub max_body_bytes: u64,
     pub content_types: Vec<String>,
     pub path_params: Vec<ParamSchemaIR>,
     pub query_params: Vec<ParamSchemaIR>,
@@ -183,9 +182,14 @@ pub struct RequestContext {
     pub attributes: HashMap<String, serde_json::Value>,
 }
 
-pub struct GatewaySnapshot<R, V> {
+#[derive(Clone, Debug)]
+pub struct GatewaySnapshot<R, V>
+where
+    R: Clone + Debug,
+    V: Clone + Debug,
+{
     pub version_id: ConfigVersionId,
-    pub published_at_unix_ms: i64,
+    pub published_at_unix_ms: u64,
     pub router: R,
     pub route_table: HashMap<RouteId, CompiledRoute>,
     pub upstreams: HashMap<UpstreamId, CompiledUpstream>,
@@ -236,7 +240,24 @@ pub struct HealthPolicy {
     pub active: bool,
     pub passive: bool,
     pub consecutive_failures: u32,
+    /// Error rate threshold as a decimal (0.0 to 1.0).
+    /// Must be finite and in the range [0.0, 1.0].
+    /// NaN and Infinity values are invalid.
+    #[serde(deserialize_with = "deserialize_finite_f64")]
     pub error_rate_threshold: f64,
+}
+
+fn deserialize_finite_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || value < 0.0 || value > 1.0 {
+        return Err(serde::de::Error::custom(
+            "error_rate_threshold must be a finite value between 0.0 and 1.0",
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -248,19 +269,17 @@ pub struct TlsPolicy {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PathRewriteCompiled {
-    pub kind: PathRewriteKind,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub pattern: Option<String>,
-    pub replace: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum PathRewriteKind {
+#[serde(tag = "kind")]
+pub enum PathRewriteCompiled {
     None,
-    Prefix,
-    Regex,
+    Prefix {
+        from: String,
+        to: String,
+    },
+    Regex {
+        pattern: String,
+        replace: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -275,13 +294,67 @@ pub struct RouteTimeouts {
     pub idle_timeout_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Percentage(u8);
+
+impl Percentage {
+    pub fn new(value: u8) -> Result<Self, String> {
+        if value > 100 {
+            Err(format!("Percentage must be between 0 and 100, got {}", value))
+        } else {
+            Ok(Self(value))
+        }
+    }
+
+    pub fn value(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Percentage {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Percentage> for u8 {
+    fn from(p: Percentage) -> Self {
+        p.0
+    }
+}
+
+impl Serialize for Percentage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Percentage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = u8::deserialize(deserializer)?;
+        Self::try_from(value).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RolloutPolicy {
-    pub percentage: u8,
+    pub percentage: Percentage,
     pub shadow: bool,
 }
 
-pub struct ValidatorStore<V> {
+#[derive(Clone, Debug)]
+pub struct ValidatorStore<V>
+where
+    V: Clone,
+{
     pub by_route: HashMap<RouteId, V>,
 }
 
