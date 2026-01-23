@@ -21,7 +21,7 @@ use gateway_core::{
 use gateway_store::{
     ConfigVersionRecord, PolicyRecord, RouteRecord, SpecRecord, Storage, UpstreamRecord,
 };
-use gateway_validate::openapi::OpenApiDocument;
+use gateway_validate::openapi::{OpenApiDocument, OpenApiError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -78,7 +78,7 @@ async fn admin_auth(
 ) -> Result<axum::response::Response, StatusCode> {
     let token = std::env::var("ADMIN_TOKEN").ok();
     let Some(token) = token else {
-        return Ok(next.run(req).await);
+        return Err(StatusCode::UNAUTHORIZED);
     };
     let header = req
         .headers()
@@ -140,7 +140,7 @@ async fn publish_spec(
         .store
         .get_spec(spec_id)
         .await?
-        .ok_or_else(|| ApiError(anyhow::anyhow!("spec not found")))?;
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
     let upstream_id = UpstreamId(Uuid::new_v4());
     let input = compiler::CompilationInput {
@@ -155,7 +155,7 @@ async fn publish_spec(
             .snapshot
             .route_table
             .get(&route.route_id)
-            .ok_or_else(|| ApiError(anyhow::anyhow!("route missing")))?;
+            .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("route missing")))?;
         state
             .store
             .insert_route(RouteRecord {
@@ -206,7 +206,7 @@ async fn list_routes(
         .store
         .get_spec(spec_id)
         .await?
-        .ok_or_else(|| ApiError(anyhow::anyhow!("spec not found")))?;
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
     let input = compiler::CompilationInput {
         spec_id,
@@ -228,11 +228,17 @@ async fn list_routes(
 }
 
 async fn validate_spec(
-    State(_state): State<AppState>,
-    Path(_spec_id): Path<String>,
-    Json(payload): Json<serde_json::Value>,
+    State(state): State<AppState>,
+    Path(spec_id): Path<String>,
+    Json(_payload): Json<serde_json::Value>,
 ) -> Result<Json<ValidationResult>, ApiError> {
-    let raw = payload.to_string();
+    let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
+    let spec = state
+        .store
+        .get_spec(spec_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
+    let raw = serde_json::to_string(&spec.raw_spec)?;
     OpenApiDocument::parse_json(&raw)?;
     Ok(Json(ValidationResult { ok: true }))
 }
@@ -258,7 +264,14 @@ async fn rollback_version(
     state
         .store
         .update_config_status(version_id, "rolled_back".to_string())
-        .await?;
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("not found") {
+                ApiError::not_found(e)
+            } else {
+                ApiError::from(e)
+            }
+        })?;
     Ok(Json(ValidationResult { ok: true }))
 }
 
@@ -290,20 +303,52 @@ struct SnapshotData {
 }
 
 #[derive(Debug)]
-struct ApiError(anyhow::Error);
+struct ApiError(StatusCode, anyhow::Error);
 
-impl<E: Into<anyhow::Error>> From<E> for ApiError {
-    fn from(err: E) -> Self {
-        Self(err.into())
+impl ApiError {
+    fn not_found(err: anyhow::Error) -> Self {
+        Self(StatusCode::NOT_FOUND, err)
+    }
+
+    fn bad_request(err: anyhow::Error) -> Self {
+        Self(StatusCode::BAD_REQUEST, err)
+    }
+
+    fn internal(err: anyhow::Error) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, err)
+    }
+}
+
+impl From<uuid::Error> for ApiError {
+    fn from(err: uuid::Error) -> Self {
+        Self::bad_request(err.into())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::bad_request(err.into())
+    }
+}
+
+impl From<OpenApiError> for ApiError {
+    fn from(err: OpenApiError) -> Self {
+        Self::bad_request(err.into())
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::internal(err)
     }
 }
 
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let body = Json(serde_json::json!({
-            "error": self.0.to_string()
+            "error": self.1.to_string()
         }));
-        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+        (self.0, body).into_response()
     }
 }
 
@@ -383,9 +428,15 @@ impl Storage for MemoryStore {
 
     async fn update_config_status(
         &self,
-        _version_id: ConfigVersionId,
-        _status: String,
+        version_id: ConfigVersionId,
+        status: String,
     ) -> Result<()> {
+        let mut versions = self.versions.lock().await;
+        let record = versions
+            .iter_mut()
+            .find(|v| v.version_id == version_id)
+            .ok_or_else(|| anyhow::anyhow!("config version not found"))?;
+        record.status = status;
         Ok(())
     }
 
