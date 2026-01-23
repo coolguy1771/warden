@@ -17,6 +17,7 @@ use axum::{
 };
 use gateway_core::{
     CompiledRoute, CompiledUpstream, ConfigVersionId, PolicyGraph, RouteIR, SpecId, UpstreamId,
+    UpstreamTarget,
 };
 use gateway_store::{
     ConfigVersionRecord, PolicyRecord, RouteRecord, SpecRecord, Storage, UpstreamRecord,
@@ -112,6 +113,12 @@ struct SpecUploadResponse {
     spec_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct PublishRequest {
+    hostnames: Vec<String>,
+    base_path: Option<String>,
+}
+
 async fn upload_spec(
     State(state): State<AppState>,
     Json(payload): Json<SpecUpload>,
@@ -134,6 +141,7 @@ async fn upload_spec(
 async fn publish_spec(
     State(state): State<AppState>,
     Path(spec_id): Path<String>,
+    Json(payload): Json<PublishRequest>,
 ) -> Result<Json<ConfigVersionResponse>, ApiError> {
     let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
     let spec = state
@@ -143,14 +151,16 @@ async fn publish_spec(
         .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
     let upstream_id = UpstreamId(Uuid::new_v4());
+    let version_id = ConfigVersionId(Uuid::new_v4());
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id,
-        hostnames: Vec::new(),
-        base_path: "".to_string(),
+        hostnames: payload.hostnames,
+        base_path: payload.base_path.unwrap_or_default(),
+        version_id,
+        targets: Vec::new(),
     };
     let output = compiler::compile_openapi(&doc, &input);
-    let version_id = ConfigVersionId(Uuid::new_v4());
 
     let mut route_records = Vec::new();
     for route in &output.routes {
@@ -212,6 +222,8 @@ async fn list_routes(
         upstream_id: UpstreamId(Uuid::new_v4()),
         hostnames: Vec::new(),
         base_path: "".to_string(),
+        version_id: ConfigVersionId(Uuid::new_v4()),
+        targets: Vec::new(),
     };
     let output = compiler::compile_openapi(&doc, &input);
     let previews = output

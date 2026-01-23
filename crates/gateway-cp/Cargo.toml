@@ -36,5 +36,12 @@ path = "../gateway-router"
 [dependencies.gateway-observe]
 path = "../gateway-observe"
 
+[dependencies.sha2]
+version = "0.10"
+features = ["std"]
+
+[dependencies.hex]
+version = "0.4"
+
 [build-dependencies]
 tonic-prost-build = "0.14"

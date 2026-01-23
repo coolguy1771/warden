@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use gateway_core::ConfigVersionId;
-use tokio::sync::{RwLock, watch};
+use sha2::{Digest, Sha256};
+use tokio::sync::{oneshot, Mutex, RwLock, watch};
 use tokio_stream::wrappers::WatchStream;
 use tonic::{Request, Response, Status};
+use tracing::error;
 
 pub mod proto {
     tonic::include_proto!("gateway.controlplane.v1");
@@ -17,7 +19,10 @@ pub struct SnapshotMessage {
 }
 
 pub fn serialize_snapshot(version_id: ConfigVersionId, payload: Vec<u8>) -> SnapshotMessage {
-    let checksum = format!("len:{}", payload.len());
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    let hash = hasher.finalize();
+    let checksum = hex::encode(hash);
     SnapshotMessage {
         version_id,
         payload,
@@ -75,13 +80,34 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneService {
     ) -> Result<Response<Self::StreamSnapshotsStream>, Status> {
         let mut ack_stream = request.into_inner();
         let last_ack = self.last_ack.clone();
-        tokio::spawn(async move {
-            while let Ok(Some(ack)) = ack_stream.message().await {
-                let mut guard = last_ack.write().await;
-                *guard = Some(ack.version_id);
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let ack_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        return;
+                    }
+                    msg_result = ack_stream.message() => {
+                        match msg_result {
+                            Ok(Some(ack)) => {
+                                let mut guard = last_ack.write().await;
+                                *guard = Some(ack.version_id);
+                            }
+                            Ok(None) => {
+                                break;
+                            }
+                            Err(e) => {
+                                error!("ack stream error: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
         let rx = self.broadcaster.subscribe();
+        let cancel_tx = Arc::new(tokio::sync::Mutex::new(Some(cancel_tx)));
+        let ack_handle = Arc::new(tokio::sync::Mutex::new(Some(ack_handle)));
         let stream = tokio_stream::StreamExt::filter_map(
             WatchStream::new(rx),
             |snapshot: Option<SnapshotMessage>| {
@@ -92,7 +118,17 @@ impl proto::control_plane_server::ControlPlane for ControlPlaneService {
                 })
             },
         );
-        let stream = tokio_stream::StreamExt::map(stream, |snapshot| Ok(snapshot));
+        let cancel_tx_clone = cancel_tx.clone();
+        let ack_handle_clone = ack_handle.clone();
+        let stream = tokio_stream::StreamExt::map(stream, move |snapshot| Ok(snapshot));
+        let stream = tokio_stream::StreamExt::take_until(stream, async move {
+            if let Some(tx) = cancel_tx_clone.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = ack_handle_clone.lock().await.take() {
+                handle.abort();
+            }
+        });
         Ok(Response::new(Box::pin(stream)))
     }
 }

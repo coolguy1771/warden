@@ -4,7 +4,7 @@ use gateway_core::{
     CompiledRoute, CompiledUpstream, ConfigVersionId, FilterChainId, FilterChainRef,
     GatewaySnapshot, HttpMethod, PathRewriteCompiled, PathRewriteKind, PolicyGraph,
     RequestValidationIR, RouteIR, RouteId, RouteTimeouts, SpecId, UpstreamId, UpstreamRef,
-    ValidationRef,
+    UpstreamTarget, ValidationRef,
 };
 use gateway_router::CompiledRouter;
 use gateway_validate::schema::{RequestValidator, compile_request_validator};
@@ -16,6 +16,8 @@ pub struct CompilationInput {
     pub upstream_id: UpstreamId,
     pub hostnames: Vec<String>,
     pub base_path: String,
+    pub version_id: ConfigVersionId,
+    pub targets: Vec<UpstreamTarget>,
 }
 
 pub struct CompilationOutput {
@@ -93,11 +95,31 @@ pub fn compile_openapi(doc: &OpenAPI, input: &CompilationInput) -> CompilationOu
         }
     }
 
+    if input.targets.is_empty() {
+        return CompilationOutput {
+            snapshot: GatewaySnapshot {
+                version_id: input.version_id,
+                published_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                router: CompiledRouter::new(),
+                route_table: HashMap::new(),
+                upstreams: HashMap::new(),
+                policy_graph: PolicyGraph {
+                    global_chain: FilterChainRef(FilterChainId(Uuid::nil())),
+                    per_route: HashMap::new(),
+                },
+                validators: gateway_core::ValidatorStore {
+                    by_route: HashMap::new(),
+                },
+            },
+            routes: Vec::new(),
+        };
+    }
+
     let upstreams = HashMap::from([(
         input.upstream_id,
         CompiledUpstream {
             upstream_id: input.upstream_id,
-            targets: Vec::new(),
+            targets: input.targets.clone(),
             lb_policy: gateway_core::LoadBalancingPolicy::RoundRobin,
             health_policy: gateway_core::HealthPolicy {
                 active: true,
@@ -115,7 +137,7 @@ pub fn compile_openapi(doc: &OpenAPI, input: &CompilationInput) -> CompilationOu
     )]);
 
     let snapshot = GatewaySnapshot {
-        version_id: ConfigVersionId(Uuid::new_v4()),
+        version_id: input.version_id,
         published_at_unix_ms: chrono::Utc::now().timestamp_millis(),
         router,
         route_table,
