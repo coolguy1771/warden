@@ -73,7 +73,7 @@ fn router(store: Arc<dyn Storage>, broadcaster: protocol::SnapshotBroadcaster) -
     Router::new()
         .route("/admin/v1/specs", post(upload_spec))
         .route("/admin/v1/specs/{spec_id}/publish", post(publish_spec))
-        .route("/admin/v1/specs/{spec_id}/routes", get(list_routes))
+        .route("/admin/v1/specs/{spec_id}/routes", post(list_routes))
         .route("/admin/v1/specs/{spec_id}/validate", post(validate_spec))
         .route("/admin/v1/config/versions", get(list_versions))
         .route(
@@ -127,7 +127,8 @@ struct SpecUploadResponse {
 #[derive(Debug, Deserialize)]
 struct UpstreamTargetInput {
     host: String,
-    port: u16,
+    #[serde(default)]
+    port: Option<u16>,
     #[serde(default)]
     scheme: Option<String>,
 }
@@ -154,8 +155,15 @@ fn build_upstream_targets(
         .into_iter()
         .map(|t| {
             let scheme = t.scheme.unwrap_or_else(|| "http".to_string());
+            let default_port = if scheme == "https" { 443 } else { 80 };
+            let port = t.port.unwrap_or(default_port);
+            let url = if port == default_port {
+                format!("{}://{}", scheme, t.host)
+            } else {
+                format!("{}://{}:{}", scheme, t.host, port)
+            };
             UpstreamTarget {
-                url: format!("{}://{}:{}", scheme, t.host, t.port),
+                url,
                 weight: 1,
                 metadata: HashMap::new(),
             }
@@ -259,7 +267,7 @@ async fn publish_spec(
 async fn list_routes(
     State(state): State<AppState>,
     Path(spec_id): Path<String>,
-    Query(params): Query<PublishRequest>,
+    Json(params): Json<PublishRequest>,
 ) -> Result<Json<Vec<RoutePreview>>, ApiError> {
     let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
     let spec = state
