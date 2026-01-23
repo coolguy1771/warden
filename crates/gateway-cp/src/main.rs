@@ -39,11 +39,19 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to parse CP_HTTP_ADDR: {}", e))?;
     tracing::info!(%http_addr, "control plane HTTP listening");
 
-    let grpc_addr = std::env::var("CP_GRPC_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(50051);
-    let grpc_addr: SocketAddr = format!("127.0.0.1:{}", grpc_addr).parse()?;
+    let grpc_addr: SocketAddr = if let Ok(addr_str) = std::env::var("CP_GRPC_ADDR") {
+        addr_str
+            .parse()
+            .map_err(|e| anyhow::anyhow!("failed to parse CP_GRPC_ADDR: {}", e))?
+    } else {
+        let port = std::env::var("CP_GRPC_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(50051);
+        format!("127.0.0.1:{}", port)
+            .parse()
+            .map_err(|e| anyhow::anyhow!("failed to parse gRPC address: {}", e))?
+    };
     let service = protocol::ControlPlaneService::new(broadcaster);
     let grpc_server = tonic::transport::Server::builder()
         .add_service(protocol::proto::control_plane_server::ControlPlaneServer::new(service))
@@ -120,6 +128,8 @@ struct SpecUploadResponse {
 struct UpstreamTargetInput {
     host: String,
     port: u16,
+    #[serde(default)]
+    scheme: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,10 +176,19 @@ async fn publish_spec(
         .targets
         .unwrap_or_default()
         .into_iter()
-        .map(|t| UpstreamTarget {
-            url: format!("http://{}:{}", t.host, t.port),
-            weight: 1,
-            metadata: HashMap::new(),
+        .map(|t| {
+            let scheme = t.scheme.unwrap_or_else(|| {
+                if t.port == 443 {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }
+            });
+            UpstreamTarget {
+                url: format!("{}://{}:{}", scheme, t.host, t.port),
+                weight: 1,
+                metadata: HashMap::new(),
+            }
         })
         .collect();
     let input = compiler::CompilationInput {
@@ -188,7 +207,12 @@ async fn publish_spec(
             .snapshot
             .route_table
             .get(&route.route_id)
-            .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("route missing")))?;
+            .ok_or_else(|| {
+                ApiError::internal(anyhow::anyhow!(
+                    "compiler consistency error: route {} missing from route_table",
+                    route.route_id.0
+                ))
+            })?;
         route_records.push(RouteRecord {
             route_id: route.route_id.0.to_string(),
             spec_id,
@@ -301,6 +325,14 @@ async fn rollback_version(
         .iter()
         .find(|v| v.version_id == version_id)
         .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("version not found")))?;
+    
+    // Verify the version is active before allowing rollback
+    if current_version.status != "active" {
+        return Err(ApiError::bad_request(anyhow::anyhow!(
+            "version not active: cannot rollback version with status '{}'",
+            current_version.status
+        )));
+    }
     
     // Find the previous active version (most recent active version created before current)
     let previous_active = versions
