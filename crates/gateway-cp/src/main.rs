@@ -1,0 +1,400 @@
+#![forbid(unsafe_code)]
+
+mod compiler;
+mod protocol;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{Request, StatusCode},
+    middleware::{self, Next},
+    routing::{get, post},
+};
+use gateway_core::{
+    CompiledRoute, CompiledUpstream, ConfigVersionId, PolicyGraph, RouteIR, SpecId, UpstreamId,
+};
+use gateway_store::{
+    ConfigVersionRecord, PolicyRecord, RouteRecord, SpecRecord, Storage, UpstreamRecord,
+};
+use gateway_validate::openapi::OpenApiDocument;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    gateway_observe::init_tracing("gateway-cp")?;
+    let store = Arc::new(MemoryStore::new());
+    let broadcaster = protocol::SnapshotBroadcaster::new();
+    let app = router(store.clone(), broadcaster.clone());
+    let addr: SocketAddr = "127.0.0.1:8081".parse()?;
+    tracing::info!(%addr, "control plane HTTP listening");
+
+    let grpc_addr = std::env::var("CP_GRPC_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(50051);
+    let grpc_addr: SocketAddr = format!("127.0.0.1:{}", grpc_addr).parse()?;
+    let service = protocol::ControlPlaneService::new(broadcaster);
+    let grpc_server = tonic::transport::Server::builder()
+        .add_service(protocol::proto::control_plane_server::ControlPlaneServer::new(service))
+        .serve(grpc_addr);
+    tracing::info!(%grpc_addr, "control plane gRPC listening");
+
+    tokio::select! {
+        result = axum::serve(tokio::net::TcpListener::bind(addr).await?, app) => {
+            result?;
+        }
+        result = grpc_server => {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+fn router(store: Arc<dyn Storage>, broadcaster: protocol::SnapshotBroadcaster) -> Router {
+    Router::new()
+        .route("/admin/v1/specs", post(upload_spec))
+        .route("/admin/v1/specs/:spec_id/publish", post(publish_spec))
+        .route("/admin/v1/specs/:spec_id/routes", get(list_routes))
+        .route("/admin/v1/specs/:spec_id/validate", post(validate_spec))
+        .route("/admin/v1/config/versions", get(list_versions))
+        .route(
+            "/admin/v1/config/rollback/:version_id",
+            post(rollback_version),
+        )
+        .with_state(AppState { store, broadcaster })
+        .layer(middleware::from_fn(admin_auth))
+}
+
+async fn admin_auth(
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let token = std::env::var("ADMIN_TOKEN").ok();
+    let Some(token) = token else {
+        return Ok(next.run(req).await);
+    };
+    let header = req
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let expected = format!("Bearer {}", token);
+    if header == expected {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    store: Arc<dyn Storage>,
+    broadcaster: protocol::SnapshotBroadcaster,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpecUpload {
+    service_id: String,
+    version: String,
+    raw_spec: serde_json::Value,
+    metadata: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct SpecUploadResponse {
+    spec_id: String,
+}
+
+async fn upload_spec(
+    State(state): State<AppState>,
+    Json(payload): Json<SpecUpload>,
+) -> Result<Json<SpecUploadResponse>, ApiError> {
+    let spec_id = SpecId(Uuid::new_v4());
+    let record = SpecRecord {
+        spec_id,
+        service_id: payload.service_id,
+        version: payload.version,
+        raw_spec: payload.raw_spec,
+        metadata: payload.metadata,
+        created_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    state.store.insert_spec(record).await?;
+    Ok(Json(SpecUploadResponse {
+        spec_id: spec_id.0.to_string(),
+    }))
+}
+
+async fn publish_spec(
+    State(state): State<AppState>,
+    Path(spec_id): Path<String>,
+) -> Result<Json<ConfigVersionResponse>, ApiError> {
+    let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
+    let spec = state
+        .store
+        .get_spec(spec_id)
+        .await?
+        .ok_or_else(|| ApiError(anyhow::anyhow!("spec not found")))?;
+    let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
+    let upstream_id = UpstreamId(Uuid::new_v4());
+    let input = compiler::CompilationInput {
+        spec_id,
+        upstream_id,
+        hostnames: Vec::new(),
+        base_path: "".to_string(),
+    };
+    let output = compiler::compile_openapi(&doc, &input);
+    for route in &output.routes {
+        let compiled = output
+            .snapshot
+            .route_table
+            .get(&route.route_id)
+            .ok_or_else(|| ApiError(anyhow::anyhow!("route missing")))?;
+        state
+            .store
+            .insert_route(RouteRecord {
+                route_id: route.route_id.0.to_string(),
+                spec_id,
+                operation_id: route.operation_id.clone(),
+                compiled_route: serde_json::to_value(compiled)?,
+            })
+            .await?;
+    }
+    let version_id = ConfigVersionId(Uuid::new_v4());
+    state
+        .store
+        .insert_config_version(ConfigVersionRecord {
+            version_id,
+            created_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+            created_by: "system".to_string(),
+            checksum: "pending".to_string(),
+            status: "active".to_string(),
+        })
+        .await?;
+    let snapshot_data = SnapshotData {
+        version_id,
+        published_at_unix_ms: output.snapshot.published_at_unix_ms,
+        routes: output.routes.clone(),
+        route_table: output.snapshot.route_table.clone(),
+        upstreams: output.snapshot.upstreams.clone(),
+        policy_graph: output.snapshot.policy_graph.clone(),
+    };
+    let snapshot_payload = serde_json::to_vec(&snapshot_data)?;
+    state
+        .store
+        .insert_snapshot(version_id, snapshot_payload.clone())
+        .await?;
+    let snapshot_msg = protocol::serialize_snapshot(version_id, snapshot_payload);
+    state.broadcaster.publish(snapshot_msg);
+    Ok(Json(ConfigVersionResponse {
+        version_id: version_id.0.to_string(),
+    }))
+}
+
+async fn list_routes(
+    State(state): State<AppState>,
+    Path(spec_id): Path<String>,
+) -> Result<Json<Vec<RoutePreview>>, ApiError> {
+    let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
+    let spec = state
+        .store
+        .get_spec(spec_id)
+        .await?
+        .ok_or_else(|| ApiError(anyhow::anyhow!("spec not found")))?;
+    let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
+    let input = compiler::CompilationInput {
+        spec_id,
+        upstream_id: UpstreamId(Uuid::new_v4()),
+        hostnames: Vec::new(),
+        base_path: "".to_string(),
+    };
+    let output = compiler::compile_openapi(&doc, &input);
+    let previews = output
+        .routes
+        .into_iter()
+        .map(|route| RoutePreview {
+            route_id: route.route_id.0.to_string(),
+            method: format!("{:?}", route.method),
+            path: route.path_template,
+        })
+        .collect();
+    Ok(Json(previews))
+}
+
+async fn validate_spec(
+    State(_state): State<AppState>,
+    Path(_spec_id): Path<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Json<ValidationResult>, ApiError> {
+    let raw = payload.to_string();
+    OpenApiDocument::parse_json(&raw)?;
+    Ok(Json(ValidationResult { ok: true }))
+}
+
+async fn list_versions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ConfigVersionResponse>>, ApiError> {
+    let versions = state.store.list_config_versions().await?;
+    let mapped = versions
+        .into_iter()
+        .map(|v| ConfigVersionResponse {
+            version_id: v.version_id.0.to_string(),
+        })
+        .collect();
+    Ok(Json(mapped))
+}
+
+async fn rollback_version(
+    State(state): State<AppState>,
+    Path(version_id): Path<String>,
+) -> Result<Json<ValidationResult>, ApiError> {
+    let version_id = ConfigVersionId(Uuid::parse_str(&version_id)?);
+    state
+        .store
+        .update_config_status(version_id, "rolled_back".to_string())
+        .await?;
+    Ok(Json(ValidationResult { ok: true }))
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigVersionResponse {
+    version_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RoutePreview {
+    route_id: String,
+    method: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ValidationResult {
+    ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotData {
+    version_id: ConfigVersionId,
+    published_at_unix_ms: i64,
+    routes: Vec<RouteIR>,
+    route_table: std::collections::HashMap<gateway_core::RouteId, CompiledRoute>,
+    upstreams: std::collections::HashMap<UpstreamId, CompiledUpstream>,
+    policy_graph: PolicyGraph,
+}
+
+#[derive(Debug)]
+struct ApiError(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(err: E) -> Self {
+        Self(err.into())
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let body = Json(serde_json::json!({
+            "error": self.0.to_string()
+        }));
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+    }
+}
+
+struct MemoryStore {
+    specs: Mutex<HashMap<SpecId, SpecRecord>>,
+    versions: Mutex<Vec<ConfigVersionRecord>>,
+    routes: Mutex<Vec<RouteRecord>>,
+    upstreams: Mutex<Vec<UpstreamRecord>>,
+    policies: Mutex<Vec<PolicyRecord>>,
+    snapshots: Mutex<HashMap<ConfigVersionId, Vec<u8>>>,
+}
+
+impl MemoryStore {
+    fn new() -> Self {
+        Self {
+            specs: Mutex::new(HashMap::new()),
+            versions: Mutex::new(Vec::new()),
+            routes: Mutex::new(Vec::new()),
+            upstreams: Mutex::new(Vec::new()),
+            policies: Mutex::new(Vec::new()),
+            snapshots: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for MemoryStore {
+    async fn insert_spec(&self, record: SpecRecord) -> Result<()> {
+        self.specs.lock().await.insert(record.spec_id, record);
+        Ok(())
+    }
+
+    async fn get_spec(&self, spec_id: SpecId) -> Result<Option<SpecRecord>> {
+        Ok(self.specs.lock().await.get(&spec_id).cloned())
+    }
+
+    async fn list_config_versions(&self) -> Result<Vec<ConfigVersionRecord>> {
+        Ok(self.versions.lock().await.clone())
+    }
+
+    async fn insert_route(&self, record: RouteRecord) -> Result<()> {
+        self.routes.lock().await.push(record);
+        Ok(())
+    }
+
+    async fn list_routes_by_spec(&self, spec_id: SpecId) -> Result<Vec<RouteRecord>> {
+        let routes = self.routes.lock().await;
+        Ok(routes
+            .iter()
+            .filter(|route| route.spec_id == spec_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn insert_upstream(&self, record: UpstreamRecord) -> Result<()> {
+        self.upstreams.lock().await.push(record);
+        Ok(())
+    }
+
+    async fn list_upstreams(&self) -> Result<Vec<UpstreamRecord>> {
+        Ok(self.upstreams.lock().await.clone())
+    }
+
+    async fn insert_policy(&self, record: PolicyRecord) -> Result<()> {
+        self.policies.lock().await.push(record);
+        Ok(())
+    }
+
+    async fn list_policies(&self) -> Result<Vec<PolicyRecord>> {
+        Ok(self.policies.lock().await.clone())
+    }
+
+    async fn insert_config_version(&self, record: ConfigVersionRecord) -> Result<()> {
+        self.versions.lock().await.push(record);
+        Ok(())
+    }
+
+    async fn update_config_status(
+        &self,
+        _version_id: ConfigVersionId,
+        _status: String,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn insert_snapshot(&self, version_id: ConfigVersionId, blob: Vec<u8>) -> Result<()> {
+        self.snapshots.lock().await.insert(version_id, blob);
+        Ok(())
+    }
+
+    async fn get_snapshot(&self, version_id: ConfigVersionId) -> Result<Option<Vec<u8>>> {
+        Ok(self.snapshots.lock().await.get(&version_id).cloned())
+    }
+}
