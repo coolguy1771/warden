@@ -191,6 +191,11 @@ async fn publish_spec(
             }
         })
         .collect();
+    if targets.is_empty() {
+        return Err(ApiError::bad_request(anyhow::anyhow!(
+            "no upstream targets provided"
+        )));
+    }
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id,
@@ -262,13 +267,32 @@ async fn list_routes(
         .await?
         .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
+    let targets = params
+        .targets
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| {
+            let scheme = t.scheme.unwrap_or_else(|| {
+                if t.port == 443 {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }
+            });
+            UpstreamTarget {
+                url: format!("{}://{}:{}", scheme, t.host, t.port),
+                weight: 1,
+                metadata: HashMap::new(),
+            }
+        })
+        .collect();
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id: UpstreamId(Uuid::new_v4()),
         hostnames: params.hostnames,
         base_path: params.base_path.unwrap_or_default(),
         version_id: ConfigVersionId(Uuid::new_v4()),
-        targets: Vec::new(),
+        targets,
     };
     let output = compiler::compile_openapi(&doc, &input);
     let previews = output
