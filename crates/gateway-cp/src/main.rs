@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{Request, StatusCode},
     middleware::{self, Next},
     routing::{get, post},
@@ -209,6 +209,7 @@ async fn publish_spec(
 async fn list_routes(
     State(state): State<AppState>,
     Path(spec_id): Path<String>,
+    Query(params): Query<PublishRequest>,
 ) -> Result<Json<Vec<RoutePreview>>, ApiError> {
     let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
     let spec = state
@@ -220,8 +221,8 @@ async fn list_routes(
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id: UpstreamId(Uuid::new_v4()),
-        hostnames: Vec::new(),
-        base_path: "".to_string(),
+        hostnames: params.hostnames,
+        base_path: params.base_path.unwrap_or_default(),
         version_id: ConfigVersionId(Uuid::new_v4()),
         targets: Vec::new(),
     };
@@ -470,9 +471,10 @@ impl Storage for MemoryStore {
         let mut versions_guard = self.versions.lock().await;
         let mut snapshots_guard = self.snapshots.lock().await;
 
+        let version_id = version.version_id;
         routes_guard.extend(routes);
         versions_guard.push(version);
-        snapshots_guard.insert(version.version_id, snapshot_blob);
+        snapshots_guard.insert(version_id, snapshot_blob);
 
         Ok(())
     }
