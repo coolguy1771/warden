@@ -139,6 +139,36 @@ struct PublishRequest {
     targets: Option<Vec<UpstreamTargetInput>>,
 }
 
+fn build_upstream_targets(
+    targets: Option<Vec<UpstreamTargetInput>>,
+) -> Result<Vec<UpstreamTarget>, ApiError> {
+    let targets_vec = targets.ok_or_else(|| {
+        ApiError::bad_request(anyhow::anyhow!("no upstream targets provided"))
+    })?;
+    if targets_vec.is_empty() {
+        return Err(ApiError::bad_request(anyhow::anyhow!(
+            "no upstream targets provided"
+        )));
+    }
+    Ok(targets_vec
+        .into_iter()
+        .map(|t| {
+            let scheme = t.scheme.unwrap_or_else(|| {
+                if t.port == 443 {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }
+            });
+            UpstreamTarget {
+                url: format!("{}://{}:{}", scheme, t.host, t.port),
+                weight: 1,
+                metadata: HashMap::new(),
+            }
+        })
+        .collect())
+}
+
 async fn upload_spec(
     State(state): State<AppState>,
     Json(payload): Json<SpecUpload>,
@@ -172,30 +202,7 @@ async fn publish_spec(
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
     let upstream_id = UpstreamId(Uuid::new_v4());
     let version_id = ConfigVersionId(Uuid::new_v4());
-    let targets = payload
-        .targets
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| {
-            let scheme = t.scheme.unwrap_or_else(|| {
-                if t.port == 443 {
-                    "https".to_string()
-                } else {
-                    "http".to_string()
-                }
-            });
-            UpstreamTarget {
-                url: format!("{}://{}:{}", scheme, t.host, t.port),
-                weight: 1,
-                metadata: HashMap::new(),
-            }
-        })
-        .collect();
-    if targets.is_empty() {
-        return Err(ApiError::bad_request(anyhow::anyhow!(
-            "no upstream targets provided"
-        )));
-    }
+    let targets = build_upstream_targets(payload.targets)?;
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id,
@@ -267,25 +274,7 @@ async fn list_routes(
         .await?
         .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("spec not found")))?;
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
-    let targets = params
-        .targets
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| {
-            let scheme = t.scheme.unwrap_or_else(|| {
-                if t.port == 443 {
-                    "https".to_string()
-                } else {
-                    "http".to_string()
-                }
-            });
-            UpstreamTarget {
-                url: format!("{}://{}:{}", scheme, t.host, t.port),
-                weight: 1,
-                metadata: HashMap::new(),
-            }
-        })
-        .collect();
+    let targets = build_upstream_targets(params.targets)?;
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id: UpstreamId(Uuid::new_v4()),
