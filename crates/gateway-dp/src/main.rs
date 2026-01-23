@@ -35,11 +35,22 @@ async fn main() -> Result<()> {
     gateway_observe::init_tracing("gateway-dp")?;
     tracing::info!(crate = "gateway-dp", "starting");
     let snapshot = default_snapshot();
+    let metrics = gateway_observe::Metrics::new()?;
     let state = Arc::new(AppState {
         snapshot: ArcSwap::from(snapshot),
         client: default_client(),
-        metrics: gateway_observe::Metrics::new()?,
+        metrics: metrics.clone(),
     });
+    
+    // Spawn snapshot task if CP_ENDPOINT is set
+    if let Ok(cp_endpoint) = std::env::var("CP_ENDPOINT") {
+        let state_clone = state.clone();
+        let metrics_clone = metrics.clone();
+        tokio::spawn(async move {
+            snapshot_task(cp_endpoint, state_clone, metrics_clone).await;
+        });
+    }
+    
     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     loop {
@@ -196,7 +207,7 @@ async fn proxy_request(
         if !is_safe_target(&target.url) {
             return Err(anyhow::anyhow!("unsafe upstream target"));
         }
-        let (upstream_uri, host) = build_upstream_uri(target.url.as_str(), req.uri());
+        let (upstream_uri, host) = build_upstream_uri(target.url.as_str(), req.uri())?;
         let upstream_req = rebuild_request(&req, upstream_uri, host)?;
 
         let connect_timeout = Duration::from_millis(route.timeouts.connect_timeout_ms);
@@ -243,19 +254,65 @@ async fn proxy_request(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("max retries exceeded")))
 }
 
-fn create_client_with_timeout(_connect_timeout: Duration) -> HyperClient {
-    let connector = hyper_util::client::legacy::connect::HttpConnector::new();
+fn create_client_with_timeout(connect_timeout: Duration) -> HyperClient {
+    use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper::service::Service;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::future::Future;
+    
+    struct TimeoutConnector<C> {
+        inner: C,
+        timeout: Duration,
+    }
+    
+    impl<C> Service<hyper::Uri> for TimeoutConnector<C>
+    where
+        C: Service<hyper::Uri> + Send + 'static,
+        C::Response: Send + 'static,
+        C::Future: Send + 'static,
+        C::Error: From<std::io::Error> + Send + 'static,
+    {
+        type Response = C::Response;
+        type Error = C::Error;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        
+        fn call(&self, req: hyper::Uri) -> Self::Future {
+            let future = self.inner.call(req);
+            let timeout = self.timeout;
+            Box::pin(async move {
+                tokio::time::timeout(timeout, future)
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "connection timeout",
+                        )
+                    })?
+            })
+        }
+        
+        fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+    }
+    
+    let inner_connector = HttpConnector::new();
+    let connector = TimeoutConnector {
+        inner: inner_connector,
+        timeout: connect_timeout,
+    };
     hyper_util::client::legacy::Client::builder(TokioExecutor::new()).build(connector)
 }
 
-fn build_upstream_uri(base: &str, uri: &http::Uri) -> (http::Uri, Option<String>) {
+fn build_upstream_uri(base: &str, uri: &http::Uri) -> Result<(http::Uri, Option<String>), anyhow::Error> {
     let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let base = base.trim_end_matches('/');
     let combined: http::Uri = format!("{}{}", base, path)
         .parse()
-        .unwrap_or_else(|_| uri.clone());
+        .map_err(|e| anyhow::anyhow!("failed to parse upstream URI '{}': {}", format!("{}{}", base, path), e))?;
     let host = combined.host().map(|value| value.to_string());
-    (combined, host)
+    Ok((combined, host))
 }
 
 async fn to_gateway_request(req: Request<Incoming>) -> Result<HttpRequest, anyhow::Error> {
@@ -340,7 +397,12 @@ fn health_response(
         } else {
             http::StatusCode::SERVICE_UNAVAILABLE
         };
-        let mut resp = Response::new(Bytes::from("ready"));
+        let body = if ready {
+            Bytes::from("ready")
+        } else {
+            Bytes::from("not ready")
+        };
+        let mut resp = Response::new(body);
         *resp.status_mut() = status;
         return Some(resp);
     }
@@ -424,18 +486,87 @@ fn is_hop_header(name: &http::HeaderName) -> bool {
 }
 
 fn is_safe_target(url: &str) -> bool {
+    use std::net::{IpAddr, ToSocketAddrs};
+    
     let Ok(uri) = url.parse::<http::Uri>() else {
         return false;
     };
     let Some(host) = uri.host() else {
         return false;
     };
-    if host == "localhost" || host == "::1" {
+    
+    // Resolve host to IP address
+    let ip_addr = if let Ok(addr) = host.parse::<IpAddr>() {
+        addr
+    } else {
+        // Try to resolve hostname
+        let socket_addr = format!("{}:0", host).to_socket_addrs();
+        match socket_addr {
+            Ok(mut addrs) => {
+                if let Some(addr) = addrs.next() {
+                    addr.ip()
+                } else {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    };
+    
+    // Check loopback addresses
+    if ip_addr.is_loopback() {
         return false;
     }
-    if host.starts_with("127.") || host.starts_with("169.254.") {
-        return false;
+    
+    // Check IPv4 private ranges
+    if let IpAddr::V4(ipv4) = ip_addr {
+        use ipnet::Ipv4Net;
+        let private_ranges = [
+            Ipv4Net::new("10.0.0.0".parse().unwrap(), 8).unwrap(),
+            Ipv4Net::new("172.16.0.0".parse().unwrap(), 12).unwrap(),
+            Ipv4Net::new("192.168.0.0".parse().unwrap(), 16).unwrap(),
+            Ipv4Net::new("169.254.0.0".parse().unwrap(), 16).unwrap(),
+        ];
+        for range in &private_ranges {
+            if range.contains(&ipv4) {
+                return false;
+            }
+        }
     }
+    
+    // Check IPv6 ULA and loopback
+    if let IpAddr::V6(ipv6) = ip_addr {
+        use ipnet::Ipv6Net;
+        // Check IPv6 ULA (fc00::/7)
+        let ula_range = Ipv6Net::new("fc00::".parse().unwrap(), 7).unwrap();
+        if ula_range.contains(&ipv6) {
+            return false;
+        }
+        // Check IPv6 loopback
+        if ipv6.is_loopback() {
+            return false;
+        }
+        // Check IPv4-mapped IPv6 addresses (::ffff:127.0.0.1)
+        if let Some(ipv4_mapped) = ipv6.to_ipv4_mapped() {
+            if ipv4_mapped.is_loopback() {
+                return false;
+            }
+            // Check if mapped IPv4 is in private ranges
+            use ipnet::Ipv4Net;
+            let private_ranges = [
+                Ipv4Net::new("10.0.0.0".parse().unwrap(), 8).unwrap(),
+                Ipv4Net::new("172.16.0.0".parse().unwrap(), 12).unwrap(),
+                Ipv4Net::new("192.168.0.0".parse().unwrap(), 16).unwrap(),
+                Ipv4Net::new("169.254.0.0".parse().unwrap(), 16).unwrap(),
+            ];
+            for range in &private_ranges {
+                if range.contains(&ipv4_mapped) {
+                    return false;
+                }
+            }
+        }
+    }
+    
     true
 }
 
@@ -504,6 +635,20 @@ async fn deserialize_and_apply_snapshot(
     state: &Arc<AppState>,
     metrics: &gateway_observe::Metrics,
 ) -> Result<gateway_core::ConfigVersionId, anyhow::Error> {
+    // Validate checksum before deserializing
+    use sha2::{Sha256, Digest};
+    let mut hasher = Sha256::new();
+    hasher.update(&snapshot_msg.payload);
+    let computed_checksum = hex::encode(hasher.finalize());
+    
+    if computed_checksum != snapshot_msg.checksum {
+        return Err(anyhow::anyhow!(
+            "checksum mismatch: expected {}, got {}",
+            snapshot_msg.checksum,
+            computed_checksum
+        ));
+    }
+    
     let data: SnapshotData = serde_json::from_slice(&snapshot_msg.payload)?;
     let mut router = CompiledRouter::new();
     let mut validators = HashMap::new();

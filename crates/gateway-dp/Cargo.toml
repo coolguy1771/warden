@@ -22,6 +22,9 @@ bytes = { workspace = true }
 arc-swap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ipnet = "2"
+sha2 = "0.10"
+hex = "0.4"
 
 [dependencies.gateway-core]
 path = "../gateway-core"

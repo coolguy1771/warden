@@ -4,6 +4,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Response;
 use tonic::transport::Channel;
+use tracing;
 
 pub mod proto {
     tonic::include_proto!("gateway.controlplane.v1");
@@ -17,6 +18,9 @@ pub struct SnapshotMessage {
 }
 
 pub struct SnapshotClient {
+    // Kept for potential future RPC calls; currently only `ack_tx` is used.
+    // See connect()/stream_snapshots() and ack() for current usage.
+    #[allow(dead_code)]
     client: proto::control_plane_client::ControlPlaneClient<Channel>,
     ack_tx: mpsc::Sender<proto::SnapshotAck>,
 }
@@ -59,15 +63,30 @@ impl SnapshotStream {
 
     pub async fn next(&mut self) -> Option<SnapshotMessage> {
         let message = self.inner.get_mut().next().await?;
-        let Ok(snapshot) = message else {
-            return None;
+        let snapshot = match message {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "SnapshotStream::next() received error from control plane stream"
+                );
+                return None;
+            }
         };
-        let version_id = ConfigVersionId(
-            snapshot
-                .version_id
-                .parse()
-                .unwrap_or_else(|_| uuid::Uuid::nil()),
-        );
+        
+        let version_id_str = snapshot.version_id.clone();
+        let version_id = match version_id_str.parse() {
+            Ok(uuid) => ConfigVersionId(uuid),
+            Err(parse_err) => {
+                tracing::error!(
+                    version_id = %version_id_str,
+                    error = %parse_err,
+                    "SnapshotStream::next() failed to parse version_id as UUID in SnapshotMessage, using nil UUID"
+                );
+                ConfigVersionId(uuid::Uuid::nil())
+            }
+        };
+        
         Some(SnapshotMessage {
             version_id,
             payload: snapshot.payload,

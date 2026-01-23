@@ -5,6 +5,23 @@ fn test_integration_test_structure() {
     assert!(true, "Integration test structure is in place");
 }
 
+struct ProcessGuard {
+    child: std::process::Child,
+}
+
+impl ProcessGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[ignore]
 #[tokio::test]
 async fn test_cp_dp_snapshot_integration_manual() {
@@ -23,14 +40,18 @@ async fn test_cp_dp_snapshot_integration_manual() {
     let mut cp_cmd = Command::new("cargo");
     cp_cmd.args(&["run", "--bin", "gateway-cp", "--package", "gateway-cp"]);
     cp_cmd.env("CP_GRPC_PORT", cp_grpc_port.to_string());
-    let _cp_handle = cp_cmd.spawn().expect("failed to start CP");
+    let cp_handle = ProcessGuard::new(cp_cmd.spawn().expect("failed to start CP"));
 
     sleep(Duration::from_millis(500)).await;
 
     let mut dp_cmd = Command::new("cargo");
     dp_cmd.args(&["run", "--bin", "gateway-dp", "--package", "gateway-dp"]);
     dp_cmd.env("CP_ENDPOINT", &cp_endpoint);
-    let _dp_handle = dp_cmd.spawn().expect("failed to start DP");
+    let dp_handle = ProcessGuard::new(dp_cmd.spawn().expect("failed to start DP"));
+    
+    // Keep both handles alive for the duration of the test
+    let _ = cp_handle;
+    let _ = dp_handle;
 
     sleep(Duration::from_secs(2)).await;
 
