@@ -1,0 +1,41 @@
+[workspace]
+members = [
+  "crates/gateway-core",
+  "crates/gateway-router",
+  "crates/gateway-validate",
+  "crates/gateway-proxy",
+  "crates/gateway-filters",
+  "crates/gateway-plugin-grpc",
+  "crates/gateway-plugin-wasm",
+  "crates/gateway-store",
+  "crates/gateway-observe",
+  "crates/gateway-dp",
+  "crates/gateway-cp",
+  "crates/gateway-mock-upstream"
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+arc-swap = "1"
+bytes = "1"
+chrono = "0.4"
+http = "1"
+hyper = { version = "1", features = ["http1", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.18"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

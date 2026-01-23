@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package gateway.extauthz.v1;
+
+service ExtAuthz {
+  rpc Check(AuthzRequest) returns (AuthzResponse);
+}
+
+message AuthzRequest {
+  map<string, string> headers = 1;
+  string method = 2;
+  string path = 3;
+  bytes body = 4;
+}
+
+message AuthzResponse {
+  bool allowed = 1;
+  uint32 status = 2;
+}

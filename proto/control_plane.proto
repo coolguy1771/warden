@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package gateway.controlplane.v1;
+
+service ControlPlane {
+  rpc StreamSnapshots(stream SnapshotAck) returns (stream Snapshot);
+}
+
+message Snapshot {
+  string version_id = 1;
+  bytes payload = 2;
+  string checksum = 3;
+}
+
+message SnapshotAck {
+  string version_id = 1;
+  bool applied = 2;
+  string error = 3;
+}
