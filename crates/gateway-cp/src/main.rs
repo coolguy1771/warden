@@ -33,8 +33,11 @@ async fn main() -> Result<()> {
     let store = Arc::new(MemoryStore::new());
     let broadcaster = protocol::SnapshotBroadcaster::new();
     let app = router(store.clone(), broadcaster.clone());
-    let addr: SocketAddr = "127.0.0.1:8081".parse()?;
-    tracing::info!(%addr, "control plane HTTP listening");
+    let http_addr = std::env::var("CP_HTTP_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8081".to_string())
+        .parse()
+        .map_err(|e| anyhow::anyhow!("failed to parse CP_HTTP_ADDR: {}", e))?;
+    tracing::info!(%http_addr, "control plane HTTP listening");
 
     let grpc_addr = std::env::var("CP_GRPC_PORT")
         .ok()
@@ -48,7 +51,7 @@ async fn main() -> Result<()> {
     tracing::info!(%grpc_addr, "control plane gRPC listening");
 
     tokio::select! {
-        result = axum::serve(tokio::net::TcpListener::bind(addr).await?, app) => {
+        result = axum::serve(tokio::net::TcpListener::bind(http_addr).await?, app) => {
             result?;
         }
         result = grpc_server => {
@@ -61,12 +64,12 @@ async fn main() -> Result<()> {
 fn router(store: Arc<dyn Storage>, broadcaster: protocol::SnapshotBroadcaster) -> Router {
     Router::new()
         .route("/admin/v1/specs", post(upload_spec))
-        .route("/admin/v1/specs/:spec_id/publish", post(publish_spec))
-        .route("/admin/v1/specs/:spec_id/routes", get(list_routes))
-        .route("/admin/v1/specs/:spec_id/validate", post(validate_spec))
+        .route("/admin/v1/specs/{spec_id}/publish", post(publish_spec))
+        .route("/admin/v1/specs/{spec_id}/routes", get(list_routes))
+        .route("/admin/v1/specs/{spec_id}/validate", post(validate_spec))
         .route("/admin/v1/config/versions", get(list_versions))
         .route(
-            "/admin/v1/config/rollback/:version_id",
+            "/admin/v1/config/rollback/{version_id}",
             post(rollback_version),
         )
         .with_state(AppState { store, broadcaster })
@@ -114,9 +117,16 @@ struct SpecUploadResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct UpstreamTargetInput {
+    host: String,
+    port: u16,
+}
+
+#[derive(Debug, Deserialize)]
 struct PublishRequest {
     hostnames: Vec<String>,
     base_path: Option<String>,
+    targets: Option<Vec<UpstreamTargetInput>>,
 }
 
 async fn upload_spec(
@@ -152,13 +162,23 @@ async fn publish_spec(
     let doc: openapiv3::OpenAPI = serde_json::from_value(spec.raw_spec)?;
     let upstream_id = UpstreamId(Uuid::new_v4());
     let version_id = ConfigVersionId(Uuid::new_v4());
+    let targets = payload
+        .targets
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| UpstreamTarget {
+            url: format!("http://{}:{}", t.host, t.port),
+            weight: 1,
+            metadata: HashMap::new(),
+        })
+        .collect();
     let input = compiler::CompilationInput {
         spec_id,
         upstream_id,
         hostnames: payload.hostnames,
         base_path: payload.base_path.unwrap_or_default(),
         version_id,
-        targets: Vec::new(),
+        targets,
     };
     let output = compiler::compile_openapi(&doc, &input);
 
@@ -242,7 +262,6 @@ async fn list_routes(
 async fn validate_spec(
     State(state): State<AppState>,
     Path(spec_id): Path<String>,
-    Json(_payload): Json<serde_json::Value>,
 ) -> Result<Json<ValidationResult>, ApiError> {
     let spec_id = SpecId(Uuid::parse_str(&spec_id)?);
     let spec = state
@@ -321,14 +340,6 @@ async fn rollback_version(
                 ApiError::from(e)
             }
         })?;
-    
-    // Ensure previous version is marked as active (in case it wasn't)
-    if previous_active.status != "active" {
-        state
-            .store
-            .update_config_status(previous_active.version_id, "active".to_string())
-            .await?;
-    }
     
     // Broadcast the snapshot to restore the previous configuration
     let snapshot_msg = protocol::serialize_snapshot(previous_active.version_id, snapshot_blob);
@@ -511,12 +522,25 @@ impl Storage for MemoryStore {
         Ok(self.snapshots.lock().await.get(&version_id).cloned())
     }
 
+    /// Insert routes, config version, and snapshot.
+    ///
+    /// # Non-atomicity Warning
+    ///
+    /// This in-memory implementation is **not atomic**. It acquires three separate
+    /// async mutexes sequentially (`routes`, `versions`, `snapshots`) and may leave
+    /// partial state if a panic or cancellation occurs between acquisitions.
+    ///
+    /// Lock acquisition order: routes -> versions -> snapshots
+    ///
+    /// Transactional guarantees are not provided by this in-memory store. Callers or
+    /// alternative Storage implementors should provide their own atomicity if required.
     async fn batch_insert_publish(
         &self,
         routes: Vec<RouteRecord>,
         version: ConfigVersionRecord,
         snapshot_blob: Vec<u8>,
     ) -> Result<()> {
+        // Lock order: routes -> versions -> snapshots (always acquire in this order)
         let mut routes_guard = self.routes.lock().await;
         let mut versions_guard = self.versions.lock().await;
         let mut snapshots_guard = self.snapshots.lock().await;
